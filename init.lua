@@ -93,7 +93,7 @@ local function loadSnapshot()
   if ok and type(data) == "table" then snapshot = data end
 end
 local function saveSnapshot()
-  if not snapshot then return end
+  if not snapshot or next(snapshot) == nil then return end  -- never persist an empty snapshot
   local f = io.open(snapPath, "w"); if not f then return end
   f:write("return {\n")
   for i, p in pairs(snapshot) do f:write(string.format("  [%d] = %q,\n", i, p)) end
@@ -135,6 +135,7 @@ local function getAllWallpapers()
   if not ok or type(result) ~= "string" then return nil end
   local list = {}
   for line in result:gmatch("[^\r\n]+") do list[#list + 1] = line end
+  if #list == 0 then return nil end   -- empty read (sleep/lock/hiccup) is a failure, not a snapshot
   return list
 end
 local function restoreAll(snap)
@@ -162,15 +163,21 @@ local function cameraInUse()
 end
 
 -- ---------- core actions ----------
+local function hasSnapshot() return snapshot ~= nil and next(snapshot) ~= nil end
+
+local function captureIfClean()
+  local cur = getAllWallpapers()                                          -- nil on a failed/empty read
+  if cur and not listHasFill(cur) then snapshot = cur; saveSnapshot() end -- never memorize a fill
+end
+
 local function applyFillToTargets()
+  if not hasSnapshot() then captureIfClean() end   -- make sure we have a way back first
+  if not hasSnapshot() then return end             -- no valid snapshot: do NOT strand the screen on a fill
   local img = materializeFillURL()
   for _, s in ipairs(targetScreens()) do s:desktopImageURL(img) end
 end
-local function captureIfClean()
-  local cur = getAllWallpapers()
-  if cur and not listHasFill(cur) then snapshot = cur; saveSnapshot() end  -- never memorize a fill
-end
-local function restoreFromSnapshot() if snapshot then restoreAll(snapshot) end end
+
+local function restoreFromSnapshot() if hasSnapshot() then restoreAll(snapshot) end end
 
 function fullReconcile()
   restoreFromSnapshot()
