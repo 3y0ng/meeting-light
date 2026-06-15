@@ -5,6 +5,9 @@ Keep a Changelog, and the project aims to follow semantic versioning.
 
 ## [Unreleased]
 
+### Fixed
+- Secondary screen could get stuck on the fill color. If the AppleScript wallpaper read briefly returned nothing (during display sleep, lock, or a hiccup), the empty result was saved as the snapshot, leaving nothing to restore. Now an empty or failed read is treated as a failure and never overwrites a good snapshot, an empty snapshot is never persisted, and a screen is never lit unless there is a valid snapshot to restore it from.
+
 ### Changed
 - Menu bar icon is now a monochrome template bulb (white in a dark menu bar, dark in a light one) instead of an emoji. Three states: outline (on and waiting), filled (camera live), slashed (paused). Falls back to the emoji icons if the image can't be built.
 
