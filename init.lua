@@ -21,19 +21,30 @@ local CONFIG = {
   defaultBrightness = 100,    -- starting brightness percent
   warmthMin     = 2700, warmthMax     = 6500,
   brightnessMin = 10,   brightnessMax = 100,
+  -- One-click presets shown in the menu. Add, remove, or edit freely.
+  presets = {
+    { name = "Warm glow",       kelvin = 3000, brightness = 80  },
+    { name = "Soft neutral",    kelvin = 4500, brightness = 90  },
+    { name = "Bright daylight", kelvin = 6500, brightness = 100 },
+  },
+  -- Keyboard shortcut that opens the slider panel. Set to nil to disable.
+  hotkey = { mods = { "cmd", "alt" }, key = "L" },
 }
 
 -- Forward declarations (functions reference each other / the menu / the panel).
 local rebuildMenu, update, fullReconcile, openPanel
 
 local snapshot = nil  -- { [desktopIndex] = "/path" }
-local settings = { enabled = true, kelvin = CONFIG.defaultKelvin, brightness = CONFIG.defaultBrightness, whiteDisplays = {} }
+-- fillDisplays holds per-screen OVERRIDES by name (true = light it, false = leave it).
+-- A screen with no entry follows the default rule: lit unless it is the main display,
+-- so a brand-new monitor lights up without any setup.
+local settings = { enabled = true, kelvin = CONFIG.defaultKelvin, brightness = CONFIG.defaultBrightness,
+                   coverScreen = false, fillDisplays = {} }
 local menubar  = nil
 local panel    = nil
 local panelBackup = nil
 
 -- ---------- helpers ----------
-local function fileExists(p) local f=io.open(p,"r"); if f then f:close(); return true end; return false end
 local function escapeAS(s)   return (s:gsub("\\","\\\\"):gsub('"','\\"')) end
 local function screenName(s) return s:name() or ("Display " .. tostring(s:id())) end
 local function isPrimary(s)  return s:id() == hs.screen.primaryScreen():id() end
@@ -104,20 +115,24 @@ local function loadSettings()
   local ok, data = pcall(dofile, setPath)
   if ok and type(data) == "table" then
     if type(data.enabled) == "boolean" then settings.enabled = data.enabled end
+    if type(data.coverScreen) == "boolean" then settings.coverScreen = data.coverScreen end
     if type(data.kelvin) == "number" then settings.kelvin = data.kelvin end
     if type(data.brightness) == "number" then settings.brightness = data.brightness end
     if not data.kelvin and type(data.warmth) == "string" then           -- migrate old presets
       local map = { cool=6500, daylight=5500, neutral=4500, warm=3500, warmer=2900 }
       settings.kelvin = map[data.warmth] or CONFIG.defaultKelvin
     end
-    if type(data.whiteDisplays) == "table" then settings.whiteDisplays = data.whiteDisplays end
+    -- whiteDisplays is the pre-rename key; its true-only entries read fine as overrides
+    local displays = data.fillDisplays or data.whiteDisplays
+    if type(displays) == "table" then settings.fillDisplays = displays end
   end
 end
 local function saveSettings()
   local f = io.open(setPath, "w"); if not f then return end
-  f:write(string.format("return {\n  enabled = %s,\n  kelvin = %d,\n  brightness = %d,\n  whiteDisplays = {\n",
-    tostring(settings.enabled), math.floor(settings.kelvin or 4500), math.floor(settings.brightness or 100)))
-  for name in pairs(settings.whiteDisplays) do f:write(string.format("    [%q] = true,\n", name)) end
+  f:write(string.format("return {\n  enabled = %s,\n  coverScreen = %s,\n  kelvin = %d,\n  brightness = %d,\n  fillDisplays = {\n",
+    tostring(settings.enabled), tostring(settings.coverScreen),
+    math.floor(settings.kelvin or 4500), math.floor(settings.brightness or 100)))
+  for name, lit in pairs(settings.fillDisplays) do f:write(string.format("    [%q] = %s,\n", name, tostring(lit))) end
   f:write("  },\n}\n"); f:close()
 end
 
@@ -150,16 +165,77 @@ local function listHasFill(list)
 end
 
 -- ---------- screens / camera ----------
+-- Explicit override wins; otherwise every screen except the main one gets lit,
+-- so a monitor this machine has never seen still works with zero setup.
+local function screenLit(s)
+  local override = settings.fillDisplays[screenName(s)]
+  if override ~= nil then return override end
+  return not isPrimary(s)
+end
 local function targetScreens()
   local out = {}
   for _, s in ipairs(hs.screen.allScreens()) do
-    if settings.whiteDisplays[screenName(s)] then out[#out + 1] = s end
+    if screenLit(s) then out[#out + 1] = s end
   end
   return out
 end
 local function cameraInUse()
   for _, cam in ipairs(hs.camera.allCameras()) do if cam:isInUse() then return true end end
   return false
+end
+
+-- ---------- full-screen fill overlays (canvas; no wallpaper writes) ----------
+-- Two users: the slider panel's live preview (a canvas color change is instant,
+-- with none of the crossfade a wallpaper write triggers), and "Cover the whole
+-- screen" mode, which lights over the menu bar, dock, and windows for a stronger,
+-- more even light. Mouse events are disabled so clicks pass through.
+local fillOverlays = {}  -- [screenId] = hs.canvas
+
+local function overlayColor()
+  local rgb = currentRGB()
+  return { red = rgb[1]/255, green = rgb[2]/255, blue = rgb[3]/255, alpha = 1 }
+end
+
+local function showOverlays()
+  local color = overlayColor()
+  local wanted = {}
+  for _, s in ipairs(targetScreens()) do
+    local id = s:id(); wanted[id] = true
+    local cv = fillOverlays[id]
+    if not cv then
+      cv = hs.canvas.new(s:fullFrame())
+      cv:level(hs.canvas.windowLevels.overlay)
+      cv:canvasMouseEvents(false, false, false, false)
+      cv[1] = { type = "rectangle", action = "fill",
+                frame = { x = "0%", y = "0%", w = "100%", h = "100%" }, fillColor = color }
+      fillOverlays[id] = cv
+      cv:show()
+    else
+      cv[1].fillColor = color; cv:frame(s:fullFrame()); cv:show()
+    end
+  end
+  for id, cv in pairs(fillOverlays) do
+    if not wanted[id] then cv:delete(); fillOverlays[id] = nil end
+  end
+end
+
+local function updateOverlayColor()
+  local color = overlayColor()
+  for _, cv in pairs(fillOverlays) do cv[1].fillColor = color end
+end
+
+local function hideOverlays()
+  for id, cv in pairs(fillOverlays) do cv:delete(); fillOverlays[id] = nil end
+end
+
+-- Overlays belong on screen while the slider panel previews, or during a
+-- meeting in cover mode. Everything that changes state funnels through here.
+local function syncOverlays()
+  if panel ~= nil or (settings.coverScreen and settings.enabled and cameraInUse()) then
+    showOverlays()
+  else
+    hideOverlays()
+  end
 end
 
 -- ---------- core actions ----------
@@ -181,7 +257,8 @@ local function restoreFromSnapshot() if hasSnapshot() then restoreAll(snapshot) 
 
 function fullReconcile()
   restoreFromSnapshot()
-  if settings.enabled and cameraInUse() then applyFillToTargets() end
+  if settings.enabled and cameraInUse() and not settings.coverScreen then applyFillToTargets() end
+  syncOverlays()
   rebuildMenu()
 end
 
@@ -189,55 +266,15 @@ function update()
   if not settings.enabled then
     restoreFromSnapshot()
   elseif cameraInUse() then
-    captureIfClean(); applyFillToTargets()
+    -- Cover mode lights with an overlay and leaves the wallpaper alone
+    if not settings.coverScreen then captureIfClean(); applyFillToTargets() end
   else
     local cur = getAllWallpapers()
     if cur and listHasFill(cur) then restoreFromSnapshot()
     elseif cur then snapshot = cur; saveSnapshot() end
   end
+  syncOverlays()
   rebuildMenu()
-end
-
--- ---------- smooth on-screen preview (canvas overlay; no wallpaper writes) ----------
--- Used only while the slider panel is open, so dragging is smooth (a canvas color
--- change is instant, with none of the crossfade animation a wallpaper change triggers).
-local previewOverlays = {}  -- [screenId] = hs.canvas
-
-local function previewColor()
-  local rgb = currentRGB()
-  return { red = rgb[1]/255, green = rgb[2]/255, blue = rgb[3]/255, alpha = 1 }
-end
-
-local function showPreview()
-  local color = previewColor()
-  local wanted = {}
-  for _, s in ipairs(targetScreens()) do
-    local id = s:id(); wanted[id] = true
-    local cv = previewOverlays[id]
-    if not cv then
-      cv = hs.canvas.new(s:fullFrame())
-      cv:level(hs.canvas.windowLevels.overlay)
-      cv:canvasMouseEvents(false, false, false, false)
-      cv[1] = { type = "rectangle", action = "fill",
-                frame = { x = "0%", y = "0%", w = "100%", h = "100%" }, fillColor = color }
-      previewOverlays[id] = cv
-      cv:show()
-    else
-      cv[1].fillColor = color; cv:show()
-    end
-  end
-  for id, cv in pairs(previewOverlays) do
-    if not wanted[id] then cv:delete(); previewOverlays[id] = nil end
-  end
-end
-
-local function updatePreviewColor()
-  local color = previewColor()
-  for _, cv in pairs(previewOverlays) do cv[1].fillColor = color end
-end
-
-local function hidePreview()
-  for id, cv in pairs(previewOverlays) do cv:delete(); previewOverlays[id] = nil end
 end
 
 -- ---------- slider panel (live preview) ----------
@@ -296,7 +333,7 @@ function openPanel()
   if panel then panel:show():bringToFront(true); return end
   captureIfClean()  -- make sure we have a clean wallpaper for after the meeting
   panelBackup = { kelvin = settings.kelvin, brightness = settings.brightness }
-  showPreview()     -- smooth on-screen preview; does NOT touch the wallpaper
+  showOverlays()    -- smooth on-screen preview; does NOT touch the wallpaper
 
   local function finish(save)
     local p = panel; panel = nil
@@ -304,10 +341,10 @@ function openPanel()
       settings.kelvin = panelBackup.kelvin
       settings.brightness = panelBackup.brightness
     end
-    hidePreview()
     saveSettings()
     if p then p:delete() end
     fullReconcile()   -- writes the wallpaper ONCE (only if a meeting is active)
+                      -- and drops or keeps the overlay via syncOverlays
   end
 
   local uc = hs.webview.usercontent.new("ml")
@@ -319,7 +356,7 @@ function openPanel()
     if b.type == "change" then
       if tonumber(b.kelvin) then settings.kelvin = tonumber(b.kelvin) end
       if tonumber(b.brightness) then settings.brightness = tonumber(b.brightness) end
-      updatePreviewColor()                 -- instant, smooth — no wallpaper write
+      updateOverlayColor()                 -- instant, smooth — no wallpaper write
     elseif b.type == "done" then finish(true)
     elseif b.type == "cancel" then finish(false) end
   end)
@@ -383,26 +420,42 @@ function rebuildMenu()
   end
 
   local items = {}
-  items[#items+1] = { title = settings.enabled and "✓ Auto-white during meetings" or "Auto-white during meetings",
+  items[#items+1] = { title = settings.enabled and "✓ Auto fill light during meetings" or "Auto fill light during meetings",
                       fn = function() settings.enabled = not settings.enabled; saveSettings(); fullReconcile() end }
   items[#items+1] = { title = "-" }
-  items[#items+1] = { title = "White these screens:", disabled = true }
+  items[#items+1] = { title = "Fill these screens:", disabled = true }
   for _, s in ipairs(hs.screen.allScreens()) do
     local name = screenName(s)
     items[#items+1] = {
       title = name .. (isPrimary(s) and "  (main)" or "  (secondary)"),
-      checked = settings.whiteDisplays[name] == true,
+      checked = screenLit(s),
       fn = function()
-        if settings.whiteDisplays[name] then settings.whiteDisplays[name] = nil
-        else settings.whiteDisplays[name] = true end
+        settings.fillDisplays[name] = not screenLit(s)
         saveSettings(); fullReconcile()
       end,
     }
   end
+  items[#items+1] = { title = "Cover the whole screen (stronger light)",
+                      checked = settings.coverScreen,
+                      fn = function() settings.coverScreen = not settings.coverScreen; saveSettings(); fullReconcile() end }
   items[#items+1] = { title = "-" }
   items[#items+1] = { title = string.format("Adjust light…  (%dK · %d%%)",
                         math.floor(settings.kelvin or 4500), math.floor(settings.brightness or 100)),
                       fn = function() openPanel() end }
+  if CONFIG.presets and #CONFIG.presets > 0 then
+    local sub = {}
+    for _, p in ipairs(CONFIG.presets) do
+      sub[#sub+1] = {
+        title = string.format("%s  (%dK · %d%%)", p.name, p.kelvin, p.brightness),
+        checked = math.floor(settings.kelvin or 0) == p.kelvin and math.floor(settings.brightness or 0) == p.brightness,
+        fn = function()
+          settings.kelvin = p.kelvin; settings.brightness = p.brightness
+          saveSettings(); update()   -- update, not reconcile: repaints in place, no restore flash
+        end,
+      }
+    end
+    items[#items+1] = { title = "Presets", menu = sub }
+  end
   items[#items+1] = { title = "-" }
   items[#items+1] = { title = cameraInUse() and "● Camera in use" or "○ Camera idle", disabled = true }
   items[#items+1] = { title = "-" }
@@ -438,22 +491,20 @@ end):start()
 
 loadSnapshot()
 loadSettings()
-if not fileExists(setPath) then
-  for _, s in ipairs(hs.screen.allScreens()) do
-    if not isPrimary(s) then settings.whiteDisplays[screenName(s)] = true end
-  end
-  saveSettings()
-end
 
 menubar = hs.menubar.new()
 buildIcons()
 require("hs.ipc")
 
+if CONFIG.hotkey and CONFIG.hotkey.key then
+  hs.hotkey.bind(CONFIG.hotkey.mods or {}, CONFIG.hotkey.key, function() openPanel() end)
+end
+
 MeetingLight = {
   update = update, reconcile = fullReconcile, openPanel = openPanel,
   status = function()
-    local n = 0; for _ in pairs(previewOverlays) do n = n + 1 end
-    return hs.inspect({ settings=settings, cameraInUse=cameraInUse(), rgb=currentRGB(), previewOverlays=n })
+    local n = 0; for _ in pairs(fillOverlays) do n = n + 1 end
+    return hs.inspect({ settings=settings, cameraInUse=cameraInUse(), rgb=currentRGB(), fillOverlays=n })
   end,
 }
 

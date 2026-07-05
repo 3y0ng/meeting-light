@@ -14,11 +14,5 @@ Optional feature: when the fill light turns on, push the external monitor to ful
 ## luacheck in CI
 Add a `.luacheckrc` and a GitHub Actions workflow that runs luacheck on pull requests. Confirm the file is warning clean first so the build is green from day one.
 
-## Rename internal `white*` terms to `fill*`
-The light is tinted now, so `whiteDisplays` and "Auto-white during meetings" are a little misleading. Rename internally to `fill*` and update the menu wording, with a small migration so existing `meeting_light_settings.lua` files still load.
-
 ## Smaller ideas
 - Brightness floor so the slider cannot go uselessly dim.
-- A keyboard shortcut to open the slider panel.
-- Optional "cover the whole screen" mode (overlay instead of wallpaper) for a stronger, more even light.
-- Remember a few favorite warmth and brightness presets in the menu.
