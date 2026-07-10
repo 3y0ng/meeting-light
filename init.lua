@@ -34,12 +34,12 @@ local CONFIG = {
 -- Forward declarations (functions reference each other / the menu / the panel).
 local rebuildMenu, update, fullReconcile, openPanel
 
-local snapshot = nil  -- { [desktopIndex] = "/path" }
+local snapshot = nil  -- { [desktopIndex] = "/path" }; merged over time, never shrunk by a bad read
 -- fillDisplays holds per-screen OVERRIDES by name (true = light it, false = leave it).
 -- A screen with no entry follows the default rule: lit unless it is the main display,
 -- so a brand-new monitor lights up without any setup.
 local settings = { enabled = true, kelvin = CONFIG.defaultKelvin, brightness = CONFIG.defaultBrightness,
-                   coverScreen = false, fillDisplays = {} }
+                   coverScreen = false, fillApplied = false, fillDisplays = {} }
 local menubar  = nil
 local panel    = nil
 local panelBackup = nil
@@ -101,7 +101,13 @@ end
 -- ---------- persistence ----------
 local function loadSnapshot()
   local ok, data = pcall(dofile, snapPath)
-  if ok and type(data) == "table" then snapshot = data end
+  if ok and type(data) == "table" then
+    snapshot = {}
+    for i, p in pairs(data) do  -- a fill in an old snapshot must never be "restored"
+      if type(i) == "number" and type(p) == "string" and not isFillPath(p) then snapshot[i] = p end
+    end
+    if next(snapshot) == nil then snapshot = nil end
+  end
 end
 local function saveSnapshot()
   if not snapshot or next(snapshot) == nil then return end  -- never persist an empty snapshot
@@ -116,6 +122,7 @@ local function loadSettings()
   if ok and type(data) == "table" then
     if type(data.enabled) == "boolean" then settings.enabled = data.enabled end
     if type(data.coverScreen) == "boolean" then settings.coverScreen = data.coverScreen end
+    if type(data.fillApplied) == "boolean" then settings.fillApplied = data.fillApplied end
     if type(data.kelvin) == "number" then settings.kelvin = data.kelvin end
     if type(data.brightness) == "number" then settings.brightness = data.brightness end
     if not data.kelvin and type(data.warmth) == "string" then           -- migrate old presets
@@ -129,38 +136,54 @@ local function loadSettings()
 end
 local function saveSettings()
   local f = io.open(setPath, "w"); if not f then return end
-  f:write(string.format("return {\n  enabled = %s,\n  coverScreen = %s,\n  kelvin = %d,\n  brightness = %d,\n  fillDisplays = {\n",
-    tostring(settings.enabled), tostring(settings.coverScreen),
+  f:write(string.format("return {\n  enabled = %s,\n  coverScreen = %s,\n  fillApplied = %s,\n  kelvin = %d,\n  brightness = %d,\n  fillDisplays = {\n",
+    tostring(settings.enabled), tostring(settings.coverScreen), tostring(settings.fillApplied),
     math.floor(settings.kelvin or 4500), math.floor(settings.brightness or 100)))
   for name, lit in pairs(settings.fillDisplays) do f:write(string.format("    [%q] = %s,\n", name, tostring(lit))) end
   f:write("  },\n}\n"); f:close()
 end
 
 -- ---------- AppleScript wallpaper get/set (reliable on Sequoia) ----------
+-- Returns { [desktopIndex] = picturePath } (desktops whose picture can't be read are
+-- omitted) plus the desktop count, or nil when the whole read failed. Every desktop
+-- emits an indexed line even when its picture reads empty — a plain list would
+-- silently shift every later desktop down a slot and misfile the snapshot.
 local function getAllWallpapers()
   local ok, result = hs.osascript.applescript([[
     set out to ""
     tell application "System Events"
-      repeat with d in desktops
-        set out to out & (picture of d) & linefeed
+      repeat with i from 1 to (count of desktops)
+        set p to ""
+        try
+          set v to picture of desktop i
+          if v is not missing value then set p to (v as text)
+        end try
+        set out to out & i & "|" & p & linefeed
       end repeat
     end tell
     return out
   ]])
   if not ok or type(result) ~= "string" then return nil end
-  local list = {}
-  for line in result:gmatch("[^\r\n]+") do list[#list + 1] = line end
-  if #list == 0 then return nil end   -- empty read (sleep/lock/hiccup) is a failure, not a snapshot
-  return list
+  local pics, count = {}, 0
+  for line in result:gmatch("[^\r\n]+") do
+    local i, p = line:match("^(%d+)|(.*)$")
+    if i then
+      count = count + 1
+      if p ~= "" then pics[tonumber(i)] = p end
+    end
+  end
+  if count == 0 then return nil end   -- empty read (sleep/lock/hiccup) is a failure, not a snapshot
+  return pics, count
+end
+local function setDesktopPicture(i, p)
+  hs.osascript.applescript(string.format(
+    'tell application "System Events" to set picture of desktop %d to "%s"', i, escapeAS(p)))
 end
 local function restoreAll(snap)
-  for i, p in pairs(snap) do
-    hs.osascript.applescript(string.format(
-      'tell application "System Events" to set picture of desktop %d to "%s"', i, escapeAS(p)))
-  end
+  for i, p in pairs(snap) do setDesktopPicture(i, p) end
 end
-local function listHasFill(list)
-  for _, p in ipairs(list) do if isFillPath(p) then return true end end
+local function listHasFill(pics)
+  for _, p in pairs(pics) do if isFillPath(p) then return true end end
   return false
 end
 
@@ -241,19 +264,73 @@ end
 -- ---------- core actions ----------
 local function hasSnapshot() return snapshot ~= nil and next(snapshot) ~= nil end
 
-local function captureIfClean()
-  local cur = getAllWallpapers()                                          -- nil on a failed/empty read
-  if cur and not listHasFill(cur) then snapshot = cur; saveSnapshot() end -- never memorize a fill
+-- Fold a read into the snapshot: adopt real wallpapers per desktop, never adopt a
+-- fill, and never drop an entry just because one desktop's picture read empty.
+-- Replacing the snapshot wholesale is what used to lose desktops that happened to
+-- be unreadable (or absent — laptop undocked) at capture time.
+local function mergeSnapshot(pics)
+  local changed = false
+  for i, p in pairs(pics) do
+    if not isFillPath(p) then                      -- never memorize a fill
+      snapshot = snapshot or {}
+      if snapshot[i] ~= p then snapshot[i] = p; changed = true end
+    end
+  end
+  if changed then saveSnapshot() end
+end
+
+-- Read the current wallpapers into the snapshot. Returns the desktop count, or nil
+-- when the read failed (the snapshot is left untouched either way).
+local function captureWallpapers()
+  local pics, count = getAllWallpapers()
+  if not pics then return nil end
+  mergeSnapshot(pics)
+  return count
+end
+
+-- The way back must exist for EVERY desktop, not just some. A snapshot that predates
+-- the current monitor setup passes hasSnapshot() but would strand the new screens.
+local function snapshotCoversAll(count)
+  if not snapshot then return false end
+  for i = 1, count do if snapshot[i] == nil then return false end end
+  return true
+end
+
+local function setFillApplied(v)
+  if settings.fillApplied == v then return end
+  settings.fillApplied = v; saveSettings()
 end
 
 local function applyFillToTargets()
-  if not hasSnapshot() then captureIfClean() end   -- make sure we have a way back first
-  if not hasSnapshot() then return end             -- no valid snapshot: do NOT strand the screen on a fill
+  local count = captureWallpapers()                -- make sure we have a way back first
+  if not count or not snapshotCoversAll(count) then return end  -- do NOT strand any screen on a fill
   local img = materializeFillURL()
   for _, s in ipairs(targetScreens()) do s:desktopImageURL(img) end
+  setFillApplied(true)
 end
 
-local function restoreFromSnapshot() if hasSnapshot() then restoreAll(snapshot) end end
+local function restoreFromSnapshot()
+  if hasSnapshot() then restoreAll(snapshot) end
+  -- A desktop can still be showing our fill with nothing to put back — typically the
+  -- snapshot predates that monitor, so it has no entry for the desktop's index.
+  -- Reusing another desktop's picture beats leaving the screen stuck on the fill.
+  local fallback = nil
+  if snapshot then
+    for i = 1, 64 do
+      local p = snapshot[i]
+      if p and not isFillPath(p) then fallback = p; break end
+    end
+  end
+  if fallback then
+    local pics = getAllWallpapers()
+    if pics then
+      for i, p in pairs(pics) do
+        if isFillPath(p) and snapshot[i] == nil then setDesktopPicture(i, fallback) end
+      end
+    end
+  end
+  setFillApplied(false)
+end
 
 function fullReconcile()
   restoreFromSnapshot()
@@ -267,11 +344,13 @@ function update()
     restoreFromSnapshot()
   elseif cameraInUse() then
     -- Cover mode lights with an overlay and leaves the wallpaper alone
-    if not settings.coverScreen then captureIfClean(); applyFillToTargets() end
+    if not settings.coverScreen then applyFillToTargets() end
   else
     local cur = getAllWallpapers()
-    if cur and listHasFill(cur) then restoreFromSnapshot()
-    elseif cur then snapshot = cur; saveSnapshot() end
+    -- fillApplied survives reloads, so a fill we set gets taken down even when the
+    -- wallpaper read can't see it (or fails outright)
+    if settings.fillApplied or (cur and listHasFill(cur)) then restoreFromSnapshot()
+    elseif cur then mergeSnapshot(cur) end
   end
   syncOverlays()
   rebuildMenu()
@@ -331,7 +410,7 @@ end
 
 function openPanel()
   if panel then panel:show():bringToFront(true); return end
-  captureIfClean()  -- make sure we have a clean wallpaper for after the meeting
+  captureWallpapers()  -- make sure we have a clean wallpaper for after the meeting
   panelBackup = { kelvin = settings.kelvin, brightness = settings.brightness }
   showOverlays()    -- smooth on-screen preview; does NOT touch the wallpaper
 
@@ -461,7 +540,7 @@ function rebuildMenu()
   items[#items+1] = { title = "-" }
   items[#items+1] = { title = "Save current wallpaper as default", fn = function()
       local cur = getAllWallpapers()
-      if cur and not listHasFill(cur) then snapshot = cur; saveSnapshot(); hs.alert.show("Wallpaper saved as default")
+      if cur and not listHasFill(cur) then mergeSnapshot(cur); hs.alert.show("Wallpaper saved as default")
       else hs.alert.show("Can't save while a screen is lit — end the meeting first") end end }
   items[#items+1] = { title = "Restore wallpaper now", fn = function() restoreFromSnapshot(); rebuildMenu() end }
   items[#items+1] = { title = "-" }
