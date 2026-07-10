@@ -6,6 +6,7 @@ Keep a Changelog, and the project aims to follow semantic versioning.
 ## [Unreleased]
 
 ### Fixed
+- Secondary screen could still get stuck on the fill color when the wallpaper snapshot predated the current monitor setup (for example, captured while the laptop was undocked). Any non-empty snapshot used to count as "a way back", so new desktops were lit without their wallpaper ever being saved, and restore then had nothing to put back on them. Now the wallpaper read is keyed by desktop index (so a desktop whose picture reads empty can no longer shift or shrink the list), reads are merged into the snapshot instead of replacing it, a screen is only lit when the snapshot covers every current desktop, and restore falls back to another desktop's picture for any desktop left showing a fill it has no entry for — which also heals screens already stuck from before the fix. A persisted `fillApplied` flag ensures the fill is taken down after a reload even when the wallpaper read cannot see it.
 - Secondary screen could get stuck on the fill color. If the AppleScript wallpaper read briefly returned nothing (during display sleep, lock, or a hiccup), the empty result was saved as the snapshot, leaving nothing to restore. Now an empty or failed read is treated as a failure and never overwrites a good snapshot, an empty snapshot is never persisted, and a screen is never lit unless there is a valid snapshot to restore it from.
 
 ### Changed
